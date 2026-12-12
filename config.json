@@ -1,0 +1,35 @@
+{
+  "channel_niche": "Indian & World History Cinematic Documentaries",
+  "language": "Hindi",
+  "storytelling_style": "High-retention conversational Hindi documentary (dramatic cold-open climax hook, suspense curiosity loops, relatable storyteller tone like top Indian history channels)",
+  "tts_provider": "auto",
+  "edge_tts_voice": "hi-IN-MadhurNeural",
+  "edge_tts_rate": "-5%",
+  "edge_tts_pitch": "-4Hz",
+  "target_chapters": 10,
+  "beats_per_chapter": 11,
+  "stock_video_ratio": 0.35,
+  "enable_embers_overlay": true,
+  "embers_opacity": 0.42,
+  "xfade_duration": 0.45,
+  "image_style_suffix": "cinematic historical film still, dramatic chiaroscuro lighting, volumetric dust and embers, ultra detailed photorealistic, IMAX documentary cinematography, moody warm amber and deep teal color grading, no text, no watermark",
+  "video_width": 1920,
+  "video_height": 1080,
+  "fps": 30,
+  "ffmpeg_preset": "fast",
+  "enable_subtitles": true,
+  "bgm_path": "assets/bgm.mp3",
+  "bgm_volume": 0.14,
+  "gemini_models": [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-4-hydrogen"
+  ],
+  "youtube": {
+    "category_id": "27",
+    "privacy_status": "private",
+    "made_for_kids": false,
+    "default_language": "hi"
+  }
+}
