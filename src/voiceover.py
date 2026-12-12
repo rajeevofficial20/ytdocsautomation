@@ -41,8 +41,21 @@ def _elevenlabs_tts(text: str, out_path: Path, api_key: str, voice_id: str) -> b
 
 
 async def _edge_tts_one(text: str, out_path: Path, voice: str, rate: str, pitch: str) -> None:
-    comm = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
-    await comm.save(str(out_path))
+   async def _edge_tts_one(text: str, out_path: Path, voice: str, rate: str, pitch: str) -> None:
+    fallback_voices = [voice, voice, "hi-IN-SwaraNeural", "en-IN-PrabhatNeural"]
+    last_err = None
+    for attempt, v in enumerate(fallback_voices, start=1):
+        try:
+            comm = edge_tts.Communicate(text=text, voice=v, rate=rate, pitch=pitch)
+            await comm.save(str(out_path))
+            if out_path.exists() and out_path.stat().st_size > 500:
+                return
+        except Exception as exc:
+            last_err = exc
+            wait_s = attempt * 3
+            print(f"[voiceover] Edge-TTS retry {attempt}/4 ({v}) in {wait_s}s: {exc}")
+            await asyncio.sleep(wait_s)
+    raise RuntimeError(f"Edge-TTS failed after 4 retries: {last_err}")
 
 
 def _format_ass_time(seconds: float) -> str:
@@ -73,10 +86,10 @@ def generate_voiceovers(
     el_voice = os.getenv("ELEVENLABS_VOICE_ID", "pNInz6obpgDQGcFmaJgB").strip()
     use_eleven = bool(el_key) and config.get("tts_provider", "auto") != "edge"
 
-    async def _run_edge_batch(pending: List[Dict[str, Any]]):
+   async def _run_edge_batch(pending: List[Dict[str, Any]]):
         for beat in pending:
             await _edge_tts_one(beat["narration"], Path(beat["audio_path"]), voice, rate, pitch)
-
+            await asyncio.sleep(0.8)
     edge_queue = []
     for beat in beats:
         idx = beat["beat_number"]
