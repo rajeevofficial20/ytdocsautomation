@@ -1,4 +1,4 @@
-"""Stage 3: Expressive Hindi storyteller voiceover (ElevenLabs optional + Free Edge-TTS) + xfade-aware ASS subtitles."""
+"""Stage 3: Expressive Hindi storyteller voiceover (ElevenLabs optional + Free Edge-TTS with retry) + xfade-aware ASS subtitles."""
 
 import asyncio
 import os
@@ -41,7 +41,6 @@ def _elevenlabs_tts(text: str, out_path: Path, api_key: str, voice_id: str) -> b
 
 
 async def _edge_tts_one(text: str, out_path: Path, voice: str, rate: str, pitch: str) -> None:
-   async def _edge_tts_one(text: str, out_path: Path, voice: str, rate: str, pitch: str) -> None:
     fallback_voices = [voice, voice, "hi-IN-SwaraNeural", "en-IN-PrabhatNeural"]
     last_err = None
     for attempt, v in enumerate(fallback_voices, start=1):
@@ -86,10 +85,11 @@ def generate_voiceovers(
     el_voice = os.getenv("ELEVENLABS_VOICE_ID", "pNInz6obpgDQGcFmaJgB").strip()
     use_eleven = bool(el_key) and config.get("tts_provider", "auto") != "edge"
 
-   async def _run_edge_batch(pending: List[Dict[str, Any]]):
+    async def _run_edge_batch(pending: List[Dict[str, Any]]):
         for beat in pending:
             await _edge_tts_one(beat["narration"], Path(beat["audio_path"]), voice, rate, pitch)
             await asyncio.sleep(0.8)
+
     edge_queue = []
     for beat in beats:
         idx = beat["beat_number"]
@@ -106,7 +106,6 @@ def generate_voiceovers(
     if edge_queue:
         asyncio.run(_run_edge_batch(edge_queue))
 
-    # Calculate exact timeline timestamps accounting for xfade overlaps
     ass_lines = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -125,7 +124,6 @@ def generate_voiceovers(
     cursor = 0.0
     for i, beat in enumerate(beats):
         raw_dur = get_media_duration(Path(beat["audio_path"]))
-        # Pad audio slightly so xfade overlap never clips spoken words
         pad = xfade_d + (0.45 if beat.get("is_chapter_start") else 0.15)
         beat_dur = max(round(raw_dur + pad, 3), 2.0)
         beat["raw_audio_duration"] = round(raw_dur, 3)
@@ -142,7 +140,6 @@ def generate_voiceovers(
                 f"Dialogue: 0,{_format_ass_time(c_start)},{_format_ass_time(c_end)},Default,,0,0,0,,{safe}"
             )
 
-        # Next beat starts xfade_d earlier because every transition overlaps by xfade_d
         if i < len(beats) - 1:
             cursor += (beat_dur - xfade_d)
         else:
