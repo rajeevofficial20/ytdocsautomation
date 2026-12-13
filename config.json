@@ -4,6 +4,8 @@
   "storytelling_style": "High-retention conversational Hindi documentary (dramatic cold-open climax hook, suspense curiosity loops, relatable storyteller tone like top Indian history channels)",
   "tts_provider": "auto",
   "edge_tts_voice": "hi-IN-SwaraNeural",
+  "fps": 24,
+  "ffmpeg_preset": "ultrafast",
   "edge_tts_rate": "-5%",
   "edge_tts_pitch": "-4Hz",
   "target_chapters": 10,
