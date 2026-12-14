@@ -31,5 +31,8 @@
     "privacy_status": "public",
     "made_for_kids": false,
     "default_language": "hi"
-  }
+  },
+"gemini_tts_voice": "Fenrir",
+"gemini_tts_style": "Deep, dramatic, calm Hindi documentary storyteller with engaging cinematic cadence",
+"gemini_tts_models": ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]
 }
