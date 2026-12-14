@@ -1,12 +1,25 @@
-"""Stage 3: Expressive Hindi storyteller voiceover (ElevenLabs optional + Free Edge-TTS with retry) + xfade-aware ASS subtitles."""
+"""Stage 3: Expressive Hindi storyteller voiceover (Gemini Flash TTS Fenrir + ElevenLabs optional + Edge-TTS fallback) + xfade-aware ASS subtitles."""
 
 import asyncio
+import base64
 import os
 import subprocess
+import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
+
 import edge_tts
 import requests
+
+
+DEFAULT_GEMINI_TTS_MODELS = [
+    "gemini-3.8-flash-lite-tts",
+    "gemini-3.8-flash-tts",
+]
+DEFAULT_GEMINI_TTS_VOICE = "Fenrir"
+DEFAULT_GEMINI_TTS_STYLE = (
+    "Deep, dramatic, calm Hindi documentary storyteller with engaging cinematic cadence"
+)
 
 
 def get_media_duration(media_path: Path) -> float:
@@ -17,6 +30,156 @@ def get_media_duration(media_path: Path) -> float:
         str(media_path),
     ]
     return float(subprocess.check_output(cmd, text=True).strip())
+
+
+def _save_audio_bytes_as_mp3(audio_bytes: bytes, mime_type: str, out_mp3: Path) -> bool:
+    """Convert WAV, MP3, or raw 24kHz s16le PCM bytes from Gemini TTS into a standard stereo MP3."""
+    mime_lower = (mime_type or "").lower()
+    is_wav = audio_bytes[:4] == b"RIFF" or "wav" in mime_lower
+    is_mp3 = (
+        audio_bytes[:3] == b"ID3"
+        or audio_bytes[:2] in (b"\xff\xfb", b"\xff\xf3")
+        or "mpeg" in mime_lower
+        or "mp3" in mime_lower
+    )
+
+    if is_mp3:
+        out_mp3.write_bytes(audio_bytes)
+        return out_mp3.stat().st_size > 1000
+
+    suffix = ".wav" if is_wav else ".pcm"
+    tmp_path = out_mp3.with_suffix(f".tmp{suffix}")
+    try:
+        tmp_path.write_bytes(audio_bytes)
+        if is_wav:
+            cmd = [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-i", str(tmp_path),
+                "-ar", "44100", "-ac", "2", "-b:a", "192k",
+                str(out_mp3),
+            ]
+        else:
+            # Raw 16-bit signed little-endian mono PCM at 24 kHz
+            cmd = [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "s16le", "-ar", "24000", "-ac", "1",
+                "-i", str(tmp_path),
+                "-ar", "44100", "-ac", "2", "-b:a", "192k",
+                str(out_mp3),
+            ]
+        subprocess.run(cmd, check=True)
+        return out_mp3.exists() and out_mp3.stat().st_size > 1000
+    except Exception as exc:
+        print(f"[voiceover] FFmpeg audio conversion error: {exc}")
+        return False
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _extract_inline_audio(data: Dict[str, Any]) -> Tuple[bytes, str]:
+    candidates = data.get("candidates") or []
+    for cand in candidates:
+        parts = (cand.get("content") or {}).get("parts") or []
+        for part in parts:
+            inline = part.get("inlineData") or part.get("inline_data")
+            if inline and inline.get("data"):
+                raw = base64.b64decode(inline["data"])
+                mime = inline.get("mimeType") or inline.get("mime_type") or ""
+                return raw, mime
+    return b"", ""
+
+
+def _gemini_tts(
+    text: str,
+    out_path: Path,
+    api_key: str,
+    models: List[str],
+    voice: str,
+    style: str,
+) -> str:
+    """
+    Generate speech using Gemini Flash TTS REST API.
+    Returns: "ok", "quota" (all models hit 429), or "error".
+    """
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
+
+    primary_payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": text,
+                        "speechMetadata": {"style": style},
+                    }
+                ],
+            }
+        ],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {"voice": voice},
+            },
+        },
+    }
+
+    legacy_payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": text}],
+            }
+        ],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {"voiceName": voice},
+                },
+            },
+        },
+    }
+
+    saw_quota = False
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for attempt in range(2):
+            payload = primary_payload if attempt == 0 else legacy_payload
+            try:
+                resp = requests.post(url, headers=headers, json=payload, timeout=60)
+                if resp.status_code == 200:
+                    audio_bytes, mime_type = _extract_inline_audio(resp.json())
+                    if audio_bytes and _save_audio_bytes_as_mp3(audio_bytes, mime_type, out_path):
+                        return "ok"
+                    print(f"[voiceover] Gemini TTS ({model}) returned no audio payload.")
+                    break
+
+                if resp.status_code == 429:
+                    saw_quota = True
+                    if attempt == 0:
+                        print(f"[voiceover] Gemini TTS ({model}) rate-limited (429); retrying in 4s...")
+                        time.sleep(4)
+                        continue
+                    print(f"[voiceover] Gemini TTS ({model}) quota hit (429); trying next model.")
+                    break
+
+                if resp.status_code == 400 and attempt == 0:
+                    continue
+
+                print(f"[voiceover] Gemini TTS ({model}) HTTP {resp.status_code}: {resp.text[:180]}")
+                break
+            except Exception as exc:
+                print(f"[voiceover] Gemini TTS ({model}) error: {exc}")
+                break
+
+    return "quota" if saw_quota else "error"
 
 
 def _elevenlabs_tts(text: str, out_path: Path, api_key: str, voice_id: str) -> bool:
@@ -41,20 +204,28 @@ def _elevenlabs_tts(text: str, out_path: Path, api_key: str, voice_id: str) -> b
 
 
 async def _edge_tts_one(text: str, out_path: Path, voice: str, rate: str, pitch: str) -> None:
-    fallback_voices = [voice, voice, "hi-IN-SwaraNeural", "en-IN-PrabhatNeural"]
-    last_err = None
-    for attempt, v in enumerate(fallback_voices, start=1):
-        try:
-            comm = edge_tts.Communicate(text=text, voice=v, rate=rate, pitch=pitch)
-            await comm.save(str(out_path))
-            if out_path.exists() and out_path.stat().st_size > 500:
-                return
-        except Exception as exc:
-            last_err = exc
-            wait_s = attempt * 3
-            print(f"[voiceover] Edge-TTS retry {attempt}/4 ({v}) in {wait_s}s: {exc}")
-            await asyncio.sleep(wait_s)
-    raise RuntimeError(f"Edge-TTS failed after 4 retries: {last_err}")
+    """Resilient Edge-TTS with retries and SwaraNeural fallback for GitHub Actions runners."""
+    candidate_voices = []
+    for v in (voice, "hi-IN-SwaraNeural", "hi-IN-MadhurNeural"):
+        if v and v not in candidate_voices:
+            candidate_voices.append(v)
+
+    last_err: Optional[Exception] = None
+    for v in candidate_voices:
+        for attempt in range(1, 5):
+            try:
+                comm = edge_tts.Communicate(text=text, voice=v, rate=rate, pitch=pitch)
+                await comm.save(str(out_path))
+                if out_path.exists() and out_path.stat().st_size > 1000:
+                    return
+            except Exception as exc:
+                last_err = exc
+                wait_s = min(2 * attempt, 8)
+                print(f"[voiceover] Edge-TTS ({v}) attempt {attempt}/4 failed ({exc}); retrying in {wait_s}s...")
+                await asyncio.sleep(wait_s)
+        print(f"[voiceover] Edge-TTS switching fallback voice after {v} failed...")
+
+    raise RuntimeError(f"All Edge-TTS voices failed for {out_path.name}: {last_err}")
 
 
 def _format_ass_time(seconds: float) -> str:
@@ -76,36 +247,80 @@ def generate_voiceovers(
     config: Dict[str, Any],
 ) -> Path:
     audio_dir.mkdir(parents=True, exist_ok=True)
-    voice = config.get("edge_tts_voice", "hi-IN-MadhurNeural")
-    rate = config.get("edge_tts_rate", "-5%")
-    pitch = config.get("edge_tts_pitch", "-4Hz")
+    edge_voice = config.get("edge_tts_voice", "hi-IN-SwaraNeural")
+    edge_rate = config.get("edge_tts_rate", "-5%")
+    edge_pitch = config.get("edge_tts_pitch", "-4Hz")
     xfade_d = float(config.get("xfade_duration", 0.45))
+
+    provider = str(config.get("tts_provider", "auto")).strip().lower()
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    gemini_models = config.get("gemini_tts_models", DEFAULT_GEMINI_TTS_MODELS)
+    gemini_voice = config.get("gemini_tts_voice", DEFAULT_GEMINI_TTS_VOICE)
+    gemini_style = config.get("gemini_tts_style", DEFAULT_GEMINI_TTS_STYLE)
+    gemini_delay = float(config.get("gemini_tts_delay", 1.2))
 
     el_key = os.getenv("ELEVENLABS_API_KEY", "").strip()
     el_voice = os.getenv("ELEVENLABS_VOICE_ID", "pNInz6obpgDQGcFmaJgB").strip()
-    use_eleven = bool(el_key) and config.get("tts_provider", "auto") != "edge"
+
+    use_gemini = bool(gemini_key) and provider in ("auto", "gemini")
+    use_eleven = bool(el_key) and provider in ("auto", "elevenlabs")
+
+    if use_gemini:
+        print(f"[voiceover] Primary TTS: Gemini Flash TTS (voice={gemini_voice}, models={gemini_models})")
+    elif use_eleven:
+        print("[voiceover] Primary TTS: ElevenLabs")
+    else:
+        print(f"[voiceover] Primary TTS: Edge-TTS ({edge_voice})")
 
     async def _run_edge_batch(pending: List[Dict[str, Any]]):
         for beat in pending:
-            await _edge_tts_one(beat["narration"], Path(beat["audio_path"]), voice, rate, pitch)
+            await _edge_tts_one(beat["narration"], Path(beat["audio_path"]), edge_voice, edge_rate, edge_pitch)
             await asyncio.sleep(0.8)
 
-    edge_queue = []
+    edge_queue: List[Dict[str, Any]] = []
+    gemini_consecutive_errors = 0
+
     for beat in beats:
         idx = beat["beat_number"]
         out_mp3 = audio_dir / f"beat_{idx:03d}.mp3"
         beat["audio_path"] = str(out_mp3)
         print(f"[voiceover] Beat {idx:03d}/{len(beats)}...")
 
+        if use_gemini:
+            status = _gemini_tts(
+                beat["narration"],
+                out_mp3,
+                gemini_key,
+                gemini_models,
+                gemini_voice,
+                gemini_style,
+            )
+            if status == "ok":
+                gemini_consecutive_errors = 0
+                if gemini_delay > 0:
+                    time.sleep(gemini_delay)
+                continue
+            elif status == "quota":
+                print("[voiceover] Gemini TTS daily/minute quota exhausted; falling back to Edge-TTS for remaining beats.")
+                use_gemini = False
+            else:
+                gemini_consecutive_errors += 1
+                if gemini_consecutive_errors >= 3:
+                    print("[voiceover] Gemini TTS failed 3 times in a row; falling back to Edge-TTS for remaining beats.")
+                    use_gemini = False
+
         if use_eleven:
             if _elevenlabs_tts(beat["narration"], out_mp3, el_key, el_voice):
                 continue
             use_eleven = False
+
         edge_queue.append(beat)
 
     if edge_queue:
+        print(f"[voiceover] Generating {len(edge_queue)} beat(s) via Edge-TTS fallback...")
         asyncio.run(_run_edge_batch(edge_queue))
 
+    # Calculate exact timeline timestamps accounting for xfade overlaps
     ass_lines = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -124,6 +339,7 @@ def generate_voiceovers(
     cursor = 0.0
     for i, beat in enumerate(beats):
         raw_dur = get_media_duration(Path(beat["audio_path"]))
+        # Pad audio slightly so xfade overlap never clips spoken words
         pad = xfade_d + (0.45 if beat.get("is_chapter_start") else 0.15)
         beat_dur = max(round(raw_dur + pad, 3), 2.0)
         beat["raw_audio_duration"] = round(raw_dur, 3)
@@ -140,6 +356,7 @@ def generate_voiceovers(
                 f"Dialogue: 0,{_format_ass_time(c_start)},{_format_ass_time(c_end)},Default,,0,0,0,,{safe}"
             )
 
+        # Next beat starts xfade_d earlier because every transition overlaps by xfade_d
         if i < len(beats) - 1:
             cursor += (beat_dur - xfade_d)
         else:
