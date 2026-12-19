@@ -1,14 +1,15 @@
 """Weekly 45-60 Min Documentary Marathon / Compilation Builder & YouTube Auto-Uploader.
 
-Works in two modes seamlessly:
+Works in two modes seamlessly (uses ONLY `youtube.upload` scope — no token re-auth needed!):
 1. Local Mode (default): Scans `output/*.mp4` for the latest N uncompiled long
    documentaries (>= 5 min), merges them with smooth fade-to-black transitions,
    generates exact YouTube chapter timestamps + a 2x2 cinematic collage thumbnail,
    writes a viral Hindi Marathon title/description via Gemini API, and uploads to
    your YouTube channel via YouTube Data API v3.
-2. Cloud / Channel Mode (`--from-youtube`): Fetches the latest N uncompiled long
-   videos directly from your own YouTube channel (via YouTube Data API v3 + yt-dlp,
-   supporting optional `cookies.txt` or `YOUTUBE_COOKIES_B64` env secret for GitHub Actions).
+2. Cloud / Channel Mode (`--from-youtube`): Reads your public channel `/videos`
+   tab via `yt-dlp --flat-playlist` (no `youtube.readonly` OAuth scope required),
+   picks the latest N uncompiled long documentaries, downloads & merges them,
+   and auto-uploads the marathon to YouTube.
 """
 
 from __future__ import annotations
@@ -20,7 +21,6 @@ import os
 import re
 import shutil
 import subprocess
-import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -41,10 +41,8 @@ DEFAULT_GEMINI_MODELS = [
     "gemini-2.5-flash-lite",
     "gemini-3.8-flash",
 ]
-YOUTUBE_SCOPES = [
-    "https://www.googleapis.com/auth/youtube.upload",
-    "https://www.googleapis.com/auth/youtube.readonly",
-]
+# Keep strictly youtube.upload so existing YOUTUBE_REFRESH_TOKEN works without re-auth
+YOUTUBE_UPLOAD_SCOPE = ["https://www.googleapis.com/auth/youtube.upload"]
 
 
 def load_json(path: Path, default: Any) -> Any:
@@ -79,16 +77,6 @@ def format_chapter_ts(seconds: float) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
-def _parse_iso8601_duration(iso_dur: str) -> float:
-    match = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", iso_dur or "")
-    if not match:
-        return 0.0
-    h = int(match.group(1) or 0)
-    m = int(match.group(2) or 0)
-    s = int(match.group(3) or 0)
-    return float(h * 3600 + m * 60 + s)
-
-
 def _clean_title_from_filename(path: Path) -> str:
     stem = re.sub(r"^\d{8}_\d{6}_", "", path.stem)
     return stem.replace("_", " ").strip().title() or path.stem
@@ -109,7 +97,7 @@ def _get_youtube_service():
         token_uri="https://oauth2.googleapis.com/token",
         client_id=client_id,
         client_secret=client_secret,
-        scopes=YOUTUBE_SCOPES,
+        scopes=YOUTUBE_UPLOAD_SCOPE,
     )
     creds.refresh(Request())
     return build("youtube", "v3", credentials=creds)
@@ -160,7 +148,6 @@ def collect_local_videos(
         if len(candidates) >= count:
             break
 
-    # Chronological order (oldest -> newest) feels better for a marathon
     candidates.reverse()
     return candidates
 
@@ -177,48 +164,66 @@ def _prepare_cookies_file(work_dir: Path) -> Optional[Path]:
     return None
 
 
+def _normalize_channel_videos_url(channel_url: str) -> str:
+    url = channel_url.strip().rstrip("/")
+    if not url.endswith("/videos"):
+        url = f"{url}/videos"
+    return url
+
+
 def collect_youtube_videos(
     work_dir: Path,
     compiled_ids: set[str],
     count: int,
     min_minutes: float,
+    channel_url: str,
 ) -> List[Dict[str, Any]]:
-    """Fetch latest uncompiled long videos from your own YouTube channel and download via yt-dlp."""
-    youtube = _get_youtube_service()
-    ch_resp = youtube.channels().list(part="contentDetails", mine=True).execute()
-    items = ch_resp.get("items") or []
-    if not items:
-        raise RuntimeError("No YouTube channel found for the authenticated credentials.")
+    """List public long videos from channel `/videos` via yt-dlp (no OAuth read scope needed) and download."""
+    if not channel_url:
+        raise RuntimeError(
+            "Missing YouTube channel URL! Add \"youtube_channel_url\": \"https://www.youtube.com/@YourHandle\" "
+            "to config.json (or pass --channel-url)."
+        )
 
-    uploads_pl = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
-    pl_resp = (
-        youtube.playlistItems()
-        .list(part="snippet,contentDetails", playlistId=uploads_pl, maxResults=30)
-        .execute()
-    )
-    vid_ids = [
-        it["contentDetails"]["videoId"]
-        for it in (pl_resp.get("items") or [])
-        if it["contentDetails"]["videoId"] not in compiled_ids
+    videos_tab_url = _normalize_channel_videos_url(channel_url)
+    cookies_path = _prepare_cookies_file(work_dir)
+
+    list_cmd = [
+        "yt-dlp",
+        "--flat-playlist",
+        "--dump-json",
+        "--playlist-end", "30",
     ]
-    if not vid_ids:
-        return []
+    if cookies_path:
+        list_cmd.extend(["--cookies", str(cookies_path)])
+    list_cmd.append(videos_tab_url)
 
-    vids_resp = (
-        youtube.videos()
-        .list(part="snippet,contentDetails", id=",".join(vid_ids[:30]))
-        .execute()
-    )
+    print(f"[compilation] Listing latest long videos from {videos_tab_url}...")
+    proc = subprocess.run(list_cmd, capture_output=True, text=True, check=True)
 
     selected_meta: List[Dict[str, Any]] = []
-    for v in vids_resp.get("items") or []:
-        title = v["snippet"]["title"]
-        if "#shorts" in title.lower() or "marathon" in title.lower() or "compilation" in title.lower():
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
             continue
-        dur = _parse_iso8601_duration(v["contentDetails"]["duration"])
-        if dur < min_minutes * 60:
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
             continue
-        selected_meta.append({"id": v["id"], "title": title, "duration": dur})
+
+        vid = str(entry.get("id") or "").strip()
+        title = str(entry.get("title") or "").strip()
+        dur = float(entry.get("duration") or 0.0)
+
+        if not vid or vid in compiled_ids:
+            continue
+        lower_t = title.lower()
+        if "#shorts" in lower_t or "marathon" in lower_t or "compilation" in lower_t:
+            continue
+        if dur > 0 and dur < min_minutes * 60:
+            continue
+
+        selected_meta.append({"id": vid, "title": title or vid, "duration": dur})
         if len(selected_meta) >= count:
             break
 
@@ -228,7 +233,6 @@ def collect_youtube_videos(
     selected_meta.reverse()
     dl_dir = work_dir / "downloads"
     dl_dir.mkdir(parents=True, exist_ok=True)
-    cookies_path = _prepare_cookies_file(work_dir)
 
     downloaded: List[Dict[str, Any]] = []
     for idx, meta in enumerate(selected_meta, start=1):
@@ -245,8 +249,12 @@ def collect_youtube_videos(
         cmd.append(url)
         print(f"[compilation] Downloading Part {idx}/{len(selected_meta)}: {meta['title']}...")
         subprocess.run(cmd, check=True)
+        actual_dur = get_duration(out_mp4)
+        if actual_dur < min_minutes * 60:
+            print(f"[compilation] Skipping {meta['id']} (duration {actual_dur/60:.1f}m < {min_minutes}m).")
+            continue
         meta["path"] = out_mp4
-        meta["duration"] = get_duration(out_mp4)
+        meta["duration"] = actual_dur
         downloaded.append(meta)
 
     return downloaded
@@ -389,7 +397,6 @@ def build_collage_thumbnail(
     for img, pos in zip(thumbs, positions):
         canvas.paste(img, pos)
 
-    # Darken slightly & add subtle gold grid dividers + center dark banner for crisp readability
     canvas = ImageEnhance.Brightness(canvas).enhance(0.62)
     draw = ImageDraw.Draw(canvas, "RGBA")
     draw.line([(640, 0), (640, 720)], fill=(212, 175, 55, 220), width=6)
@@ -534,6 +541,7 @@ def main() -> None:
     parser.add_argument("--count", type=int, default=4, help="Number of documentaries to merge (default: 4)")
     parser.add_argument("--min-minutes", type=float, default=5.0, help="Minimum duration per video in minutes")
     parser.add_argument("--from-youtube", action="store_true", help="Pull latest long videos directly from your YouTube channel")
+    parser.add_argument("--channel-url", type=str, default=None, help="Public YouTube channel URL (e.g. https://www.youtube.com/@Handle)")
     parser.add_argument("--skip-upload", action="store_true", help="Build compilation locally without uploading")
     args = parser.parse_args()
 
@@ -548,7 +556,12 @@ def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     if args.from_youtube:
-        parts = collect_youtube_videos(work_dir, compiled_ids, args.count, args.min_minutes)
+        channel_url = (
+            args.channel_url
+            or os.getenv("YOUTUBE_CHANNEL_URL", "").strip()
+            or str(config.get("youtube_channel_url", "")).strip()
+        )
+        parts = collect_youtube_videos(work_dir, compiled_ids, args.count, args.min_minutes, channel_url)
     else:
         parts = collect_local_videos(output_dir, compiled_ids, args.count, args.min_minutes)
 
