@@ -34,5 +34,6 @@
   },
 "gemini_tts_voice": "Fenrir",
 "gemini_tts_style": "Deep, dramatic, calm Hindi documentary storyteller with engaging cinematic cadence",
-"gemini_tts_models": ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]
+"gemini_tts_models": ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"],
+  "youtube_channel_url": "https://www.youtube.com/@rajeev_official_yt"
 }
