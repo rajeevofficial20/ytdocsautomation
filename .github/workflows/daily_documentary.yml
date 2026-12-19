@@ -2,7 +2,7 @@ name: Daily Viral Hindi Documentary V3
 
 on:
   schedule:
-    # Runs daily at 6:00 PM IST (12:30 UTC)
+    # Runs daily at 4:30 PM IST (11:00 UTC)
     - cron: "0 11 * * *"
   workflow_dispatch:
     inputs:
@@ -53,12 +53,22 @@ jobs:
         run: |
           ARGS=""
           if [ -n "${{ github.event.inputs.custom_topic }}" ]; then
-            ARGS="$ARGS --topic "${{ github.event.inputs.custom_topic }}""
+            ARGS="$ARGS --topic \"${{ github.event.inputs.custom_topic }}\""
           fi
           if [ "${{ github.event.inputs.skip_upload }}" = "true" ]; then
             ARGS="$ARGS --skip-upload"
           fi
           eval python main.py $ARGS
+
+      - name: Save Documentary MP4 to marathon-pool Release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view marathon-pool >/dev/null 2>&1 || gh release create marathon-pool --title "Marathon Video Pool" --notes "Daily documentaries saved for weekly marathon"
+          for f in output/*.mp4; do
+            [ -f "$f" ] && gh release upload marathon-pool "$f" --clobber
+          done
 
       - name: Upload Backup Artifact
         uses: actions/upload-artifact@v4
@@ -70,7 +80,7 @@ jobs:
       - name: Commit updated topics & used_topics.json
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add topics.json used_topics.json
           git diff --staged --quiet || git commit -m "chore: mark V3 documentary topic as published"
           git pull --rebase origin main
