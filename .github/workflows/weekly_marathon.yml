@@ -2,6 +2,7 @@ name: Weekly Hindi Documentary Marathon
 
 on:
   schedule:
+    # Every Sunday at 6:00 PM IST (12:30 UTC)
     - cron: "30 12 * * 0"
   workflow_dispatch:
     inputs:
@@ -37,11 +38,24 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg fonts-noto-core
 
-      - name: Install Python dependencies & yt-dlp
+      - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          pip install --upgrade yt-dlp pillow requests python-dotenv google-api-python-client google-auth google-auth-oauthlib
+          pip install --upgrade pillow requests python-dotenv google-api-python-client google-auth google-auth-oauthlib
+
+      - name: Download Daily Documentaries from marathon-pool Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p output
+          if gh release view marathon-pool >/dev/null 2>&1; then
+            gh release download marathon-pool -D output/ --pattern "*.mp4" --clobber || true
+            gh release download marathon-pool -D output/ --pattern "*_metadata.txt" --clobber || true
+            ls -lh output/
+          else
+            echo "marathon-pool release not found yet. Wait for daily_documentary.yml to save at least 2 videos."
+          fi
 
       - name: Build and Upload Weekly Marathon
         env:
@@ -49,19 +63,30 @@ jobs:
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
-          YOUTUBE_COOKIES_B64: ${{ secrets.YOUTUBE_COOKIES_B64 }}
         run: |
           COUNT="${{ github.event.inputs.count || '4' }}"
           EXTRA_ARGS=""
           if [ "${{ github.event.inputs.skip_upload }}" = "true" ]; then
             EXTRA_ARGS="--skip-upload"
           fi
-          python weekly_compilation.py --from-youtube --count "$COUNT" $EXTRA_ARGS
+          python weekly_compilation.py --count "$COUNT" $EXTRA_ARGS
 
-      - name: Commit updated compiled_videos.json
+      - name: Clean Compiled MP4s from marathon-pool & Commit Log
         if: ${{ github.event.inputs.skip_upload != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ -f compiled_videos.json ]; then
+            python - << 'EOF'
+          import json, subprocess
+          compiled = json.loads(open("compiled_videos.json", encoding="utf-8").read())
+          for name in compiled:
+              if str(name).endswith(".mp4"):
+                  subprocess.run(
+                      ["gh", "release", "delete-asset", "marathon-pool", name, "-y"],
+                      check=False,
+                  )
+          EOF
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add compiled_videos.json
