@@ -1,4 +1,4 @@
-"""Viral Hindi Documentary Bot V3 — 12-15+ Min Long Script + Real HD Stock Video + AI Art + Moving Embers + xfade."""
+"""Viral Hindi Documentary Bot V3 — 12-15+ Min Long Script + Real HD Stock Video + AI Art + Moving Embers + xfade + Auto Viral Shorts."""
 
 import argparse
 import json
@@ -16,6 +16,7 @@ from src.media_fetcher import fetch_beat_media, generate_thumbnail_bg
 from src.visual_renderer import render_overlays_and_thumbnail
 from src.video_assembler import assemble_documentary_v3, build_chapters_text
 from src.youtube_uploader import upload_to_youtube
+from src.shorts_clipper import generate_and_upload_shorts
 
 ROOT = Path(__file__).resolve().parent
 
@@ -25,12 +26,23 @@ def slugify(text: str) -> str:
     return ascii_only[:45] or "documentary"
 
 
+def _extract_video_id(upload_result) -> str | None:
+    if isinstance(upload_result, str) and upload_result.strip():
+        return upload_result.strip()
+    if isinstance(upload_result, dict):
+        vid = upload_result.get("id") or upload_result.get("video_id")
+        if vid:
+            return str(vid).strip()
+    return None
+
+
 def main():
     load_dotenv(ROOT / ".env")
 
     parser = argparse.ArgumentParser(description="Viral Hindi Documentary Bot V3")
     parser.add_argument("--topic", type=str, default=None, help="Optional custom topic")
     parser.add_argument("--skip-upload", action="store_true", help="Render locally without uploading")
+    parser.add_argument("--skip-shorts", action="store_true", help="Skip auto viral Shorts clipping & upload")
     parser.add_argument("--fast-test", action="store_true", help="Quick 2-chapter (~2 min) quality test before full 15-min run")
     args = parser.parse_args()
 
@@ -119,10 +131,11 @@ def main():
         project_root=ROOT,
     )
 
-    # Stage 6: Upload to YouTube (unless --skip-upload)
+    # Stage 6: Upload long documentary to YouTube (unless --skip-upload)
     full_description = f"{blueprint['description']}\n\n{build_chapters_text(blueprint['beats'])}"
+    long_video_id = None
     if not args.skip_upload:
-        upload_to_youtube(
+        upload_res = upload_to_youtube(
             video_path=out_video,
             thumbnail_path=out_thumb,
             title=blueprint["title"],
@@ -130,6 +143,7 @@ def main():
             tags=blueprint.get("tags", []),
             config=config,
         )
+        long_video_id = _extract_video_id(upload_res)
         if not args.topic and not args.fast_test:
             mark_topic_used(used_path, topic_item["topic"])
     else:
@@ -139,8 +153,24 @@ def main():
             encoding="utf-8",
         )
 
+    # Stage 7: Auto-cut 2-3 viral 9:16 Shorts from the documentary & schedule upload
+    shorts_results = []
+    if not args.skip_shorts:
+        shorts_work_dir = (output_dir / f"{run_slug}_shorts") if args.skip_upload else build_dir
+        shorts_results = generate_and_upload_shorts(
+            long_video_path=out_video,
+            beats=blueprint["beats"],
+            topic_title=topic_item["topic"],
+            work_dir=shorts_work_dir,
+            config=config,
+            long_video_id=long_video_id,
+            skip_upload=args.skip_upload,
+        )
+
     shutil.rmtree(build_dir, ignore_errors=True)
-    print(f"\n=== V3 DONE! Video: {out_video.name} | Thumbnail: {out_thumb.name} ===\n")
+    print(
+        f"\n=== V3 DONE! Video: {out_video.name} | Thumbnail: {out_thumb.name} | Shorts: {len(shorts_results)} ===\n"
+    )
 
 
 if __name__ == "__main__":
