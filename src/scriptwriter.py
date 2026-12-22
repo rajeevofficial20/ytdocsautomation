@@ -1,4 +1,4 @@
-"""Stage 2 (V3): Chapter-by-Chapter 12-15+ minute long documentary script engine."""
+"""Stage 2 (V3): Chapter-by-Chapter 12-15+ minute long documentary script engine with 503-resilient retries."""
 
 import json
 import os
@@ -8,6 +8,7 @@ from typing import Any, Dict, List
 import requests
 
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 CAMERA_MOVES = ["zoom_in", "zoom_out", "pan_right", "pan_left", "dramatic_push", "slow_drift"]
 
 
@@ -25,14 +26,42 @@ def _extract_json(raw_text: str) -> Dict[str, Any]:
         return json.loads(match.group(0))
 
 
+def _call_groq_json(prompt: str, temperature: float = 0.78) -> Dict[str, Any]:
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not groq_key:
+        raise RuntimeError("GROQ_API_KEY not configured.")
+    resp = requests.post(
+        GROQ_ENDPOINT,
+        headers={
+            "Authorization": f"Bearer {groq_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": "llama-3.3-70b-versatile",
+            "temperature": temperature,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": "Return ONLY valid JSON matching the user's schema."},
+                {"role": "user", "content": prompt},
+            ],
+        },
+        timeout=120,
+    )
+    resp.raise_for_status()
+    text = resp.json()["choices"][0]["message"]["content"]
+    return _extract_json(text)
+
+
 def _call_gemini_json(prompt: str, config: Dict[str, Any], temperature: float = 0.78) -> Dict[str, Any]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("Missing GEMINI_API_KEY in .env / Secrets.")
 
-    models: List[str] = config.get(
-        "gemini_models",
-        ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-4-hydrogen"],
+    models: List[str] = list(
+        config.get(
+            "gemini_models",
+            ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-4-hydrogen"],
+        )
     )
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -42,34 +71,53 @@ def _call_gemini_json(prompt: str, config: Dict[str, Any], temperature: float = 
         },
     }
 
+    round_waits = [0, 25, 45, 75]  # 4 full rounds to survive temporary 503 high-demand spikes
+    dead_models = set()
     last_error = None
-    for model in models:
-        url = GEMINI_ENDPOINT.format(model=model)
-        for attempt in range(1, 3):
-            try:
-                resp = requests.post(
-                    url,
-                    headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-                    json=payload,
-                    timeout=120,
-                )
-                if resp.status_code in (429, 500, 503):
-                    last_error = f"{model} HTTP {resp.status_code}: {resp.text[:160]}"
-                    print(f"[scriptwriter] {last_error}. Retrying/falling back...")
-                    time.sleep(3 * attempt)
-                    continue
-                if resp.status_code == 404:
-                    last_error = f"{model} HTTP 404 Not Found"
-                    break
-                resp.raise_for_status()
-                text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                return _extract_json(text)
-            except Exception as exc:
-                last_error = str(exc)
-                print(f"[scriptwriter] {model} error: {exc}")
-                time.sleep(2)
 
-    raise RuntimeError(f"All Gemini models failed. Last error: {last_error}")
+    for round_idx, cooldown in enumerate(round_waits, start=1):
+        if cooldown > 0:
+            print(f"[scriptwriter] All Gemini models busy (503/timeout). Waiting {cooldown}s before retry round {round_idx}/{len(round_waits)}...")
+            time.sleep(cooldown)
+
+        for model in models:
+            if model in dead_models:
+                continue
+            url = GEMINI_ENDPOINT.format(model=model)
+            for attempt in range(1, 3):
+                try:
+                    resp = requests.post(
+                        url,
+                        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                        json=payload,
+                        timeout=120,
+                    )
+                    if resp.status_code in (429, 500, 503):
+                        last_error = f"{model} HTTP {resp.status_code}: {resp.text[:160]}"
+                        print(f"[scriptwriter] {last_error}. Retrying/falling back...")
+                        time.sleep(5 * attempt)
+                        continue
+                    if resp.status_code == 404:
+                        last_error = f"{model} HTTP 404 Not Found"
+                        dead_models.add(model)
+                        break
+                    resp.raise_for_status()
+                    text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    return _extract_json(text)
+                except Exception as exc:
+                    last_error = str(exc)
+                    print(f"[scriptwriter] {model} error: {exc}")
+                    time.sleep(4)
+
+    # Optional free Groq backup if GROQ_API_KEY is set in GitHub Secrets
+    if os.getenv("GROQ_API_KEY", "").strip():
+        try:
+            print("[scriptwriter] Gemini busy across all rounds; falling back to Groq (llama-3.3-70b-versatile)...")
+            return _call_groq_json(prompt, temperature=temperature)
+        except Exception as exc:
+            last_error = f"Groq fallback also failed: {exc} | Gemini: {last_error}"
+
+    raise RuntimeError(f"All Gemini models failed after {len(round_waits)} rounds. Last error: {last_error}")
 
 
 def _generate_master_outline(
