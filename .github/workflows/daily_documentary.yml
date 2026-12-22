@@ -3,7 +3,7 @@ name: Daily Viral Hindi Documentary V3
 on:
   schedule:
     # Runs daily at 4:30 PM IST (11:00 UTC)
-    - cron: "0 11 * * *"
+    - cron: "30 5 * * *"   # 11:00 AM IST (5:00 PM publish ke liye 6 hr buffer)
   workflow_dispatch:
     inputs:
       custom_topic:
